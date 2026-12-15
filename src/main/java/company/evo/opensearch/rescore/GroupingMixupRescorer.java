@@ -77,7 +77,7 @@ public class GroupingMixupRescorer implements Rescorer {
 
     @Override
     public TopDocs rescore(TopDocs topDocs, IndexSearcher searcher, RescoreContext rescoreContext)
-            throws IOException
+        throws IOException
     {
         assert rescoreContext != null;
         if (topDocs == null || topDocs.totalHits.value() == 0 || topDocs.scoreDocs.length == 0) {
@@ -109,7 +109,7 @@ public class GroupingMixupRescorer implements Rescorer {
             ScoreDoc hit = hits[hitIx];
             LeafReaderContext prevReaderContext = currentReaderContext;
 
-            // find segment that contains current document
+            // Find a segment that contains current document
             while (hit.doc >= currentReaderEndDoc) {
                 currentReaderIx++;
                 currentReaderContext = readerContexts.get(currentReaderIx);
@@ -119,8 +119,8 @@ public class GroupingMixupRescorer implements Rescorer {
             int docId = hit.doc - currentReaderContext.docBase;
             if (currentReaderContext != prevReaderContext) {
                 groupValues = rescoreCtx.groupingField
-                        .load(currentReaderContext)
-                        .getBytesValues();
+                    .load(currentReaderContext)
+                    .getBytesValues();
                 declineScript = rescoreCtx.declineScript.newInstance(currentReaderContext);
             }
             if (groupValues.advanceExact(docId)) {
@@ -129,12 +129,12 @@ public class GroupingMixupRescorer implements Rescorer {
                 groupValueBuilder.clear();
             }
             hitToScriptData.put(
-                    hit.doc,
-                    new HitScriptData(docId, groupValueBuilder.toBytesRef(), declineScript)
+                hit.doc,
+                new HitScriptData(docId, groupValueBuilder.toBytesRef(), declineScript)
             );
         }
 
-        // Sort by group value
+        // Sort by a group value
         Arrays.sort(hits, 0, windowSize, (a, b) -> {
             int cmp = hitToScriptData.get(a.doc).groupValue.compareTo(hitToScriptData.get(b.doc).groupValue);
             if (cmp == 0) {
@@ -143,16 +143,19 @@ public class GroupingMixupRescorer implements Rescorer {
             return cmp;
         });
 
+        // Calculate a document position inside its group
         final Map<BytesRef, Integer> groupPositions = new HashMap<>();
-
         for (int hitIx = 0; hitIx < windowSize; hitIx++) {
             ScoreDoc hit = hits[hitIx];
-            hitToScriptData.get(hit.doc).position = groupPositions.compute(hitToScriptData.get(hit.doc).groupValue, (k, curPos) -> {
-                if (curPos == null) {
-                    return 0;
+            hitToScriptData.get(hit.doc).position = groupPositions.compute(
+                hitToScriptData.get(hit.doc).groupValue,
+                (k, curPos) -> {
+                    if (curPos == null) {
+                        return 0;
+                    }
+                    return ++curPos;
                 }
-                return ++curPos;
-            });
+            );
         }
 
         // Sort by document ordinal again to be able to execute script.
@@ -188,8 +191,12 @@ public class GroupingMixupRescorer implements Rescorer {
     }
 
     @Override
-    public Explanation explain(int topLevelDocId, IndexSearcher searcher, RescoreContext rescoreContext,
-                               Explanation sourceExplanation) {
+    public Explanation explain(
+        int topLevelDocId,
+        IndexSearcher searcher,
+        RescoreContext rescoreContext,
+        Explanation sourceExplanation
+    ) {
         // We cannot explain new scores because we only have single document at this point
         return sourceExplanation;
     }
