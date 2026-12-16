@@ -28,7 +28,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.BytesRefBuilder;
+import org.apache.lucene.util.BytesRefHash;
 import org.opensearch.index.fielddata.IndexFieldData;
 import org.opensearch.index.fielddata.SortedBinaryDocValues;
 import org.opensearch.script.ScoreScript;
@@ -60,17 +60,19 @@ public class GroupingMixupRescorer implements Rescorer {
         return a.doc - b.doc;
     };
 
+    private static final BytesRef MISSING_GROUP_VALUE = new BytesRef();
+
     private final Logger logger = LogManager.getLogger(getClass());
 
     private static class HitScriptData {
         final int docId;
-        final BytesRef groupValue;
+        final int groupId;
         final ScoreScript script;
         int position = 0;
 
-        HitScriptData(int docId, BytesRef groupValue, ScoreScript script) {
+        HitScriptData(int docId, int groupId, ScoreScript script) {
             this.docId = docId;
-            this.groupValue = groupValue;
+            this.groupId = groupId;
             this.script = script;
         }
     }
@@ -117,7 +119,7 @@ public class GroupingMixupRescorer implements Rescorer {
         SortedBinaryDocValues groupValues = null;
         ScoreScript declineScript = null;
 
-        BytesRefBuilder groupValueBuilder = new BytesRefBuilder();
+        final var groupIds = new BytesRefHash();
         final Map<Integer, HitScriptData> hitToScriptData = new HashMap<>();
 
         for (int hitIx = 0; hitIx < windowSize; hitIx++) {
@@ -138,20 +140,28 @@ public class GroupingMixupRescorer implements Rescorer {
                     .getBytesValues();
                 declineScript = rescoreCtx.declineScript.newInstance(currentReaderContext);
             }
+            BytesRef groupValue;
             if (groupValues.advanceExact(docId)) {
-                groupValueBuilder.copyBytes(groupValues.nextValue());
+                groupValue = groupValues.nextValue();
             } else {
-                groupValueBuilder.clear();
+                groupValue = MISSING_GROUP_VALUE;
+            }
+            var groupId = groupIds.add(groupValue);
+            if (groupId < 0) {
+                groupId = -groupId - 1;
             }
             hitToScriptData.put(
                 hit.doc,
-                new HitScriptData(docId, groupValueBuilder.toBytesRef(), declineScript)
+                new HitScriptData(docId, groupId, declineScript)
             );
         }
 
         // Sort by a group value
         Arrays.sort(hits, 0, windowSize, (a, b) -> {
-            int cmp = hitToScriptData.get(a.doc).groupValue.compareTo(hitToScriptData.get(b.doc).groupValue);
+            final int cmp = Integer.compare(
+                hitToScriptData.get(a.doc).groupId,
+                hitToScriptData.get(b.doc).groupId
+            );
             if (cmp == 0) {
                 return SCORE_DOC_COMPARATOR.compare(a, b);
             }
@@ -159,18 +169,11 @@ public class GroupingMixupRescorer implements Rescorer {
         });
 
         // Calculate a document position inside its group
-        final Map<BytesRef, Integer> groupPositions = new HashMap<>();
+        final int[] groupPositions = new int[groupIds.size()];
         for (int hitIx = 0; hitIx < windowSize; hitIx++) {
-            ScoreDoc hit = hits[hitIx];
-            hitToScriptData.get(hit.doc).position = groupPositions.compute(
-                hitToScriptData.get(hit.doc).groupValue,
-                (k, curPos) -> {
-                    if (curPos == null) {
-                        return 0;
-                    }
-                    return ++curPos;
-                }
-            );
+            final var hit = hits[hitIx];
+            final var hitScriptData = hitToScriptData.get(hit.doc);
+            hitScriptData.position = groupPositions[hitScriptData.groupId]++;
         }
 
         // Sort by document ordinal again to be able to execute script.
