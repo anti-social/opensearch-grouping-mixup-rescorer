@@ -26,8 +26,14 @@ import org.opensearch.core.common.io.stream.Writeable;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
+import org.opensearch.index.fielddata.IndexFieldData;
+import org.opensearch.index.mapper.MappedFieldType;
+import org.opensearch.index.query.QueryShardContext;
+import org.opensearch.script.ScoreScript;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
+import org.opensearch.search.lookup.SearchLookup;
+import org.opensearch.search.rescore.RescoreContext;
 import org.opensearch.search.rescore.RescorerBuilder;
 import org.opensearch.test.AbstractWireSerializingTestCase;
 
@@ -35,6 +41,10 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import static java.util.Collections.singletonList;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class GroupingMixupRescorerBuilderTests extends AbstractWireSerializingTestCase<GroupingMixupRescorerBuilder> {
     @Override
@@ -80,5 +90,67 @@ public class GroupingMixupRescorerBuilderTests extends AbstractWireSerializingTe
         rescorerBuilder.toXContent(contentBuilder, null);
         String serializedJson = BytesReference.bytes(contentBuilder).utf8ToString();
         assertEquals(json, serializedJson);
+    }
+
+    private static Script positionScript(Map<String, Object> params) {
+        return new Script(ScriptType.INLINE, "grouping_mixup_scripts", "position_recip", params);
+    }
+
+    public void testWriteableName() {
+        assertEquals("grouping_mixup", new GroupingMixupRescorerBuilder("f", positionScript(new HashMap<>())).getWriteableName());
+    }
+
+    public void testRewriteReturnsSameInstance() {
+        GroupingMixupRescorerBuilder builder = new GroupingMixupRescorerBuilder("f", positionScript(new HashMap<>()));
+        assertSame(builder, builder.rewrite(null));
+    }
+
+    public void testEqualsAndHashCodeDifferWhenOnlyFieldDiffers() {
+        GroupingMixupRescorerBuilder a = new GroupingMixupRescorerBuilder("brand", positionScript(new HashMap<>()));
+        GroupingMixupRescorerBuilder b = new GroupingMixupRescorerBuilder("seller", positionScript(new HashMap<>()));
+        assertNotEquals(a, b);
+        assertNotEquals(a.hashCode(), b.hashCode());
+    }
+
+    public void testEqualsAndHashCodeDifferWhenOnlyScriptDiffers() {
+        Map<String, Object> params = new HashMap<>();
+        params.put("m", 2.0);
+        GroupingMixupRescorerBuilder a = new GroupingMixupRescorerBuilder("brand", positionScript(new HashMap<>()));
+        GroupingMixupRescorerBuilder b = new GroupingMixupRescorerBuilder("brand", positionScript(params));
+        assertNotEquals(a, b);
+        assertNotEquals(a.hashCode(), b.hashCode());
+    }
+
+    public void testEqualsAndHashCodeSameWhenFieldAndScriptEqual() {
+        GroupingMixupRescorerBuilder a = new GroupingMixupRescorerBuilder("brand", positionScript(new HashMap<>()));
+        GroupingMixupRescorerBuilder b = new GroupingMixupRescorerBuilder("brand", positionScript(new HashMap<>()));
+        assertEquals(a, b);
+        assertEquals(a.hashCode(), b.hashCode());
+    }
+
+    public void testInnerBuildContextPassesWindowSizeAndScriptParams() throws IOException {
+        Map<String, Object> params = new HashMap<>();
+        params.put("m", 2.0);
+        Script script = positionScript(params);
+        GroupingMixupRescorerBuilder builder = new GroupingMixupRescorerBuilder("brand", script);
+
+        QueryShardContext shardContext = mock(QueryShardContext.class);
+        MappedFieldType fieldType = mock(MappedFieldType.class);
+        IndexFieldData<?> fieldData = mock(IndexFieldData.class);
+        ScoreScript.Factory factory = mock(ScoreScript.Factory.class);
+        ScoreScript.LeafFactory leafFactory = mock(ScoreScript.LeafFactory.class);
+        SearchLookup lookup = mock(SearchLookup.class);
+        when(shardContext.fieldMapper("brand")).thenReturn(fieldType);
+        when(shardContext.getForField(fieldType)).thenReturn((IndexFieldData) fieldData);
+        when(shardContext.compile(script, ScoreScript.CONTEXT)).thenReturn(factory);
+        when(shardContext.lookup()).thenReturn(lookup);
+        when(factory.newFactory(any(), any(), any())).thenReturn(leafFactory);
+
+        RescoreContext context = builder.innerBuildContext(42, shardContext);
+
+        assertEquals(42, context.getWindowSize());
+        verify(shardContext).fieldMapper("brand");
+        verify(shardContext).getForField(fieldType);
+        verify(factory).newFactory(params, lookup, null);
     }
 }
