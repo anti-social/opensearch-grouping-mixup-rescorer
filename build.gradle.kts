@@ -23,6 +23,16 @@ configureOpensearchPlugin(
 
 version = Versions.project
 
+// Test clusters run OpenSearch with an empty environment. On systems without /usr/bin tools
+// (NixOS, see shell.nix) their shell scripts need an explicit PATH.
+System.getenv("TEST_CLUSTER_PATH")?.let { testClusterPath ->
+    configure<NamedDomainObjectContainer<org.opensearch.gradle.testclusters.OpenSearchCluster>> {
+        named("integTest") {
+            environment("PATH", testClusterPath)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JMH micro-benchmarks: ./gradlew jmh [-Pjmh.include=<regex>] [-Pjmh.args="..."] [-Pjmh.results=<file.json>]
 // They are not part of `check`, `assemble` or the plugin bundle.
