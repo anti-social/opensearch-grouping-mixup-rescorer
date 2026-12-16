@@ -75,6 +75,21 @@ public class GroupingMixupRescorer implements Rescorer {
         }
     }
 
+    /** Boxed positions are immutable, so one cache is shared by all searches. */
+    private static final Double[] BOXED_POSITIONS = new Double[1024];
+    static {
+        for (int i = 0; i < BOXED_POSITIONS.length; i++) {
+            BOXED_POSITIONS[i] = (double) i;
+        }
+    }
+
+    static Double boxedPosition(int position) {
+        if (position >= 0 && position < BOXED_POSITIONS.length) {
+            return BOXED_POSITIONS[position];
+        }
+        return Double.valueOf(position);
+    }
+
     @Override
     public TopDocs rescore(TopDocs topDocs, IndexSearcher searcher, RescoreContext rescoreContext)
         throws IOException
@@ -168,7 +183,7 @@ public class GroupingMixupRescorer implements Rescorer {
             HitScriptData hitScriptData = hitToScriptData.get(hit.doc);
             hitScriptData.script.setDocument(hitScriptData.docId);
             Map<String, Object> scriptParams = hitScriptData.script.getParams();
-            scriptParams.put(POSITION_PARAMETER_NAME, (double) hitScriptData.position);
+            scriptParams.put(POSITION_PARAMETER_NAME, boxedPosition(hitScriptData.position));
             hit.score = hit.score * (float) hitScriptData.script.execute(null);
         }
 
