@@ -46,14 +46,17 @@ public class GroupingMixupRescorer implements Rescorer {
 
     static final GroupingMixupRescorer INSTANCE = new GroupingMixupRescorer();
 
+    /**
+     * Descending score, then ascending doc id. Scores are compared with {@link Float#compare} as OpenSearch
+     * does when it asserts that rescored hits are sorted: {@code -0.0} is below {@code 0.0} and NaN is above
+     * every other score, so the order is total and the assertion holds for any script result.
+     */
     private static final Comparator<ScoreDoc> SCORE_DOC_COMPARATOR = (a, b) -> {
-        if (a.score > b.score) {
-            return -1;
+        final int cmp = Float.compare(b.score, a.score);
+        if (cmp != 0) {
+            return cmp;
         }
-        else if (a.score < b.score) {
-            return 1;
-        }
-        return a.doc - b.doc;
+        return Integer.compare(a.doc, b.doc);
     };
 
     private static final BytesRef MISSING_GROUP_VALUE = new BytesRef();
