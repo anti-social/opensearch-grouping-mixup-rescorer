@@ -153,6 +153,23 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * The shift must not round the first hit below the window above the last rescored hit:
+     * OpenSearch asserts {@code Float.compare(scoreDocs[i].score, scoreDocs[i - 1].score) <= 0}.
+     */
+    public void testShiftKeepsHitsSortedDespiteRounding() throws IOException {
+        try (var index = index(seg(doc(kw("a")), doc(kw("b"))))) {
+            // window: 10 * 0.01 = 0.099999994; 1 - (1 - 0.099999994) rounds to 0.100000024
+            final TopDocs result = index.rescore(
+                topDocs(hit(0, 10F), hit(1, 1F)), keywordData(), 1, constant(0.01));
+            for (int i = 1; i < result.scoreDocs.length; i++) {
+                assertTrue(
+                    dump(result.scoreDocs) + " is not sorted at " + i,
+                    Float.compare(result.scoreDocs[i].score, result.scoreDocs[i - 1].score) <= 0);
+            }
+        }
+    }
+
     /** When the window gap is negative the hits below the window are moved up. */
     public void testShiftCanMoveHitsUp() throws IOException {
         try (var index = index(seg(doc(kw("a")), doc(kw("b")), doc(kw("c"))))) {
