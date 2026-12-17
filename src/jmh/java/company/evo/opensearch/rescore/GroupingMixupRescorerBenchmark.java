@@ -67,7 +67,7 @@ public class GroupingMixupRescorerBenchmark {
     @Param({"10000"})
     public int windowSize;
 
-    @Param({"100000"})
+    @Param({"1000"})
     public int numGroups;
 
     @Param({"INT", "KEYWORD"})
