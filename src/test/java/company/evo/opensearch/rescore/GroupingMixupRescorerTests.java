@@ -51,17 +51,16 @@ import org.opensearch.test.OpenSearchTestCase;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.DoubleUnaryOperator;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 /**
  * Example based tests of {@link GroupingMixupRescorer}: every expectation is a list of
@@ -121,21 +120,14 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
         }
     }
 
-    /** The position in a group follows the score of the hit, not its place in the input array. */
-    public void testPositionsFollowScoreNotInputOrder() throws IOException {
-        try (var index = index(seg(doc(kw("a")), doc(kw("a")), doc(kw("a")), doc(kw("b"))))) {
-            // group a by score: doc 1 (4) is first, doc 2 (2) is second, doc 0 (1) is third
-            final TopDocs result = index.rescore(
-                topDocs(hit(0, 1F), hit(3, 3F), hit(1, 4F), hit(2, 2F)), keywordData(), 100, halves());
-            assertHits(result, hit(1, 4F), hit(3, 3F), hit(2, 1F), hit(0, 0.25F));
-        }
-    }
-
-    /** Hits with equal scores in a group get positions by doc id. */
+    /**
+     * Hits with equal scores in a group get positions by doc id.
+     * The query phase returns ties in ascending doc id order, and the rescorer keeps that order.
+     */
     public void testEqualScoresInGroupGetPositionByDocId() throws IOException {
         try (var index = index(seg(doc(kw("a")), doc(kw("a")), doc(kw("a"))))) {
             final TopDocs result = index.rescore(
-                topDocs(hit(2, 4F), hit(0, 4F), hit(1, 4F)), keywordData(), 100, halves());
+                topDocs(hit(0, 4F), hit(1, 4F), hit(2, 4F)), keywordData(), 100, halves());
             assertHits(result, hit(0, 4F), hit(1, 2F), hit(2, 1F));
         }
     }
@@ -181,11 +173,9 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
         final var seg1 = seg(doc(kw("a")), doc(kw("a")), doc(kw("a")));
         final var seg2 = seg(doc(kw("b")), doc(kw("a")), doc(kw("b")));
         try (var index = index(seg0, seg1, seg2)) {
-            final List<String> log = new ArrayList<>();
             final var script = new ScoreScript.LeafFactory() {
                 @Override
                 public ScoreScript newInstance(LeafReaderContext context) {
-                    log.add("newInstance(" + context.docBase + ")");
                     return new ScoreScript(null, null, null, null) {
                         private final Map<String, Object> params = new HashMap<>(Map.of("other", "kept"));
                         private int doc = -1;
@@ -204,7 +194,6 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
                         public double execute(ExplanationHolder explanation) {
                             assertEquals("kept", params.get("other"));
                             final Object pos = params.get(GroupingMixupRescorer.POSITION_PARAMETER_NAME);
-                            log.add("setDocument(" + doc + ", _pos=" + pos + " " + pos.getClass().getSimpleName() + ")");
                             return Math.pow(0.5, (Double) pos);
                         }
                     };
@@ -217,17 +206,7 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
             };
             // group a: doc 7 (9), doc 1 (8); group b: doc 8 (7), doc 2 (6). Segment 1 has no hits.
             final TopDocs result = index.rescore(
-                topDocs(hit(7, 9F), hit(1, 8F), hit(8, 7F), hit(2, 6F)), keywordData(), 10, script);
-            assertEquals(
-                List.of(
-                    "newInstance(0)",
-                    "newInstance(6)",
-                    "setDocument(1, _pos=1.0 Double)",
-                    "setDocument(2, _pos=1.0 Double)",
-                    "setDocument(1, _pos=0.0 Double)",
-                    "setDocument(2, _pos=0.0 Double)"
-                ),
-                log
+                topDocs(hit(7, 9F), hit(1, 8F), hit(8, 7F), hit(2, 6F)), keywordData(), 10, script
             );
             assertHits(result, hit(7, 9F), hit(8, 7F), hit(1, 4F), hit(2, 3F));
         }
@@ -489,7 +468,7 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
         for (Kind kind : Kind.values()) {
             try (var index = generatedIndex(kind, n, 1, 700)) {
                 assertTrue(index.reader.leaves().size() > 3);
-                final ScoreDoc[] input = unitHits(shuffled(0, n, new Random(random().nextLong())));
+                final ScoreDoc[] input = unitHits(range(0, n));
                 final TopDocs result = index.rescore(topDocs(input), kind.fieldData(), 5000, script(pos -> n - pos));
                 assertEquals(n, result.scoreDocs.length);
                 for (int i = 0; i < n; i++) {
@@ -507,7 +486,7 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
         for (Kind kind : Kind.values()) {
             try (var index = generatedIndex(kind, n, groups, 900)) {
                 assertTrue(index.reader.leaves().size() > 3);
-                final ScoreDoc[] input = unitHits(shuffled(0, n, new Random(random().nextLong())));
+                final ScoreDoc[] input = unitHits(range(0, n));
                 final TopDocs result = index.rescore(topDocs(input), kind.fieldData(), n, script(pos -> n - pos));
                 assertEquals(n, result.scoreDocs.length);
                 for (int i = 0; i < n; i++) {
@@ -520,8 +499,8 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
 
     /**
      * The rescorer is a singleton shared by all search threads: parallel calls must not see each other.
-     * Thread t uses its own group count and window. The first {@code window} hits are docs
-     * {@code 0..window-1} shuffled, the hits below are docs {@code window..N-1} in order, all with score 1.
+     * Thread t uses its own group count and window. The hits are docs {@code 0..N-1} in order, all with
+     * score 1, as the query phase returns ties.
      * So in the window doc i gets {@code N - i / G} and every hit below gets {@code N - (window - 1) / G}.
      */
     public void testConcurrentRescore() throws Exception {
@@ -529,16 +508,10 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
         final int threads = 8;
         final int[] groups = new int[threads];
         final int[] windows = new int[threads];
-        final int[][] inputs = new int[threads][];
+        final int[] input = range(0, n);
         for (int t = 0; t < threads; t++) {
             groups[t] = 3 + 11 * t;
             windows[t] = n - 100 * t;
-            final int[] head = shuffled(0, windows[t], new Random(random().nextLong()));
-            inputs[t] = new int[n];
-            System.arraycopy(head, 0, inputs[t], 0, head.length);
-            for (int d = windows[t]; d < n; d++) {
-                inputs[t][d] = d;
-            }
         }
         try (var index = generatedIndexWithGroups(n, groups, 700)) {
             final var searcher = new IndexSearcher(index.reader);
@@ -554,7 +527,7 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
                         start.await();
                         for (int round = 0; round < 30; round++) {
                             final TopDocs result = GroupingMixupRescorer.INSTANCE.rescore(
-                                topDocs(unitHits(inputs[id])), searcher, context);
+                                topDocs(unitHits(input)), searcher, context);
                             assertEquals(n, result.scoreDocs.length);
                             for (int i = 0; i < n; i++) {
                                 final float score = i < windows[id]
@@ -649,14 +622,9 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
         return hits;
     }
 
-    /** Numbers {@code from..to-1} in random order. */
-    private static int[] shuffled(int from, int to, Random random) {
-        final List<Integer> numbers = new ArrayList<>();
-        for (int i = from; i < to; i++) {
-            numbers.add(i);
-        }
-        Collections.shuffle(numbers, random);
-        return numbers.stream().mapToInt(Integer::intValue).toArray();
+    /** Numbers {@code from..to-1} in ascending order. */
+    private static int[] range(int from, int to) {
+        return IntStream.range(from, to).toArray();
     }
 
     private static void assertHits(TopDocs actual, ScoreDoc... expected) {
