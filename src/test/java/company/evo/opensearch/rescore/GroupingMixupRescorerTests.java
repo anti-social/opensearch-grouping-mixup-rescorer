@@ -162,11 +162,31 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
             // window: 10 * 0.01 = 0.099999994; 1 - (1 - 0.099999994) rounds to 0.100000024
             final TopDocs result = index.rescore(
                 topDocs(hit(0, 10F), hit(1, 1F)), keywordData(), 1, constant(0.01));
-            for (int i = 1; i < result.scoreDocs.length; i++) {
-                assertTrue(
-                    dump(result.scoreDocs) + " is not sorted at " + i,
-                    Float.compare(result.scoreDocs[i].score, result.scoreDocs[i - 1].score) <= 0);
-            }
+            assertSortedLikeOpenSearch(result);
+        }
+    }
+
+    /** {@code 0.0} is above {@code -0.0}, as {@link Float#compare} orders them. */
+    public void testPositiveZeroIsAboveNegativeZero() throws IOException {
+        try (var index = index(seg(doc(kw("a")), doc(kw("a"))))) {
+            // doc 0 is first in the group: 0 * -1 = -0.0; doc 1 is second: 0 * 1 = 0.0
+            final TopDocs result = index.rescore(
+                topDocs(hit(0, 0F), hit(1, 0F)), keywordData(), 2, script(pos -> pos == 0 ? -1 : 1));
+            assertSortedLikeOpenSearch(result);
+            assertEquals(1, result.scoreDocs[0].doc);
+            assertEquals(0, result.scoreDocs[1].doc);
+        }
+    }
+
+    /** NaN is above every other score, as {@link Float#compare} orders it. */
+    public void testNaNScoreIsFirst() throws IOException {
+        try (var index = index(seg(doc(kw("a")), doc(kw("b"))))) {
+            // doc 1: Infinity * 0 = NaN; doc 0: 2 * 0 = 0
+            final TopDocs result = index.rescore(
+                topDocs(hit(1, Float.POSITIVE_INFINITY), hit(0, 2F)), keywordData(), 2, constant(0.0));
+            assertSortedLikeOpenSearch(result);
+            assertEquals(1, result.scoreDocs[0].doc);
+            assertTrue(Float.isNaN(result.scoreDocs[0].score));
         }
     }
 
@@ -642,6 +662,15 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
     /** Numbers {@code from..to-1} in ascending order. */
     private static int[] range(int from, int to) {
         return IntStream.range(from, to).toArray();
+    }
+
+    /** The check OpenSearch's {@code RescoreProcessor} asserts after every rescorer. */
+    private static void assertSortedLikeOpenSearch(TopDocs actual) {
+        for (int i = 1; i < actual.scoreDocs.length; i++) {
+            assertTrue(
+                dump(actual.scoreDocs) + " is not sorted at " + i,
+                Float.compare(actual.scoreDocs[i].score, actual.scoreDocs[i - 1].score) <= 0);
+        }
     }
 
     private static void assertHits(TopDocs actual, ScoreDoc... expected) {
