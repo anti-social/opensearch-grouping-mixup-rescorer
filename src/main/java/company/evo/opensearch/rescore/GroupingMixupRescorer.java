@@ -39,9 +39,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
-import java.util.HashMap;
 import java.util.Map;
-import java.util.Set;
 
 public class GroupingMixupRescorer implements Rescorer {
     public static final String POSITION_PARAMETER_NAME = "_pos";
@@ -61,17 +59,6 @@ public class GroupingMixupRescorer implements Rescorer {
     private static final BytesRef MISSING_GROUP_VALUE = new BytesRef();
 
     private final Logger logger = LogManager.getLogger(getClass());
-
-    private static class HitScriptData {
-        final int docId;
-        final int groupId;
-        int position = 0;
-
-        HitScriptData(int docId, int groupId) {
-            this.docId = docId;
-            this.groupId = groupId;
-        }
-    }
 
     private static class LeafReaderScanner {
         private int curReaderIx = -1;
@@ -140,10 +127,11 @@ public class GroupingMixupRescorer implements Rescorer {
         SortedBinaryDocValues groupValues = null;
 
         final var groupIds = new BytesRefHash();
-        final Map<Integer, HitScriptData> hitToScriptData = new HashMap<>();
+        final var hitGroupIds = new int[windowSize];
 
         for (int i = 0; i < windowSize; i++) {
             final var hitWithIx = hitsWithIndices[i];
+            final var hitIx = (int) hitWithIx;
             final var hitDoc = (int) (hitWithIx >> 32);
 
             LeafReaderContext prevReaderContext = currentReaderContext;
@@ -165,40 +153,37 @@ public class GroupingMixupRescorer implements Rescorer {
             if (groupId < 0) {
                 groupId = -groupId - 1;
             }
-            hitToScriptData.put(
-                hitDoc,
-                new HitScriptData(docId, groupId)
-            );
+            hitGroupIds[hitIx] = groupId;
         }
 
-        // Calculate a document position inside its group
-        final int[] groupPositions = new int[groupIds.size()];
-        for (int i = 0; i < windowSize; i++) {
-            final var hit = hits[i];
-            final var hitScriptData = hitToScriptData.get(hit.doc);
-            hitScriptData.position = groupPositions[hitScriptData.groupId]++;
+        // Calculate a document position inside its group.
+        final var groupPositions = new int[groupIds.size()];
+        final var positions = new int[windowSize];
+        for (int hitIx = 0; hitIx < windowSize; hitIx++) {
+            positions[hitIx] = groupPositions[hitGroupIds[hitIx]]++;
         }
 
         currentReader = new LeafReaderScanner(readerContexts);
         currentReaderContext = null;
         ScoreScript declineScript = null;
         for (int i = 0; i < windowSize; i++) {
-            final var hitIx = (int) hitsWithIndices[i];
+            final var hitWithIx = hitsWithIndices[i];
+            final var hitIx = (int) hitWithIx;
+            final var hitDoc = (int) (hitWithIx >> 32);
             ScoreDoc hit = hits[hitIx];
 
             LeafReaderContext prevReaderContext = currentReaderContext;
-            currentReaderContext = currentReader.advance(hit.doc);
+            currentReaderContext = currentReader.advance(hitDoc);
 
-            int docId = hit.doc - currentReaderContext.docBase;
+            int docId = hitDoc - currentReaderContext.docBase;
             if (currentReaderContext != prevReaderContext) {
                 declineScript = rescoreCtx.declineScript.newInstance(currentReaderContext);
             }
 
             // Calculate new score
-            HitScriptData hitScriptData = hitToScriptData.get(hit.doc);
-            declineScript.setDocument(hitScriptData.docId);
+            declineScript.setDocument(docId);
             Map<String, Object> scriptParams = declineScript.getParams();
-            scriptParams.put(POSITION_PARAMETER_NAME, boxedPosition(hitScriptData.position));
+            scriptParams.put(POSITION_PARAMETER_NAME, boxedPosition(positions[hitIx]));
             hit.score = hit.score * (float) declineScript.execute(null);
         }
 
