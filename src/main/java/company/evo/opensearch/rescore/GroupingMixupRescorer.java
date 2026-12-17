@@ -48,8 +48,6 @@ public class GroupingMixupRescorer implements Rescorer {
 
     static final GroupingMixupRescorer INSTANCE = new GroupingMixupRescorer();
 
-    private static final Comparator<ScoreDoc> DOC_COMPARATOR = Comparator.comparingInt((d) -> d.doc);
-
     private static final Comparator<ScoreDoc> SCORE_DOC_COMPARATOR = (a, b) -> {
         if (a.score > b.score) {
             return -1;
@@ -67,13 +65,32 @@ public class GroupingMixupRescorer implements Rescorer {
     private static class HitScriptData {
         final int docId;
         final int groupId;
-        final ScoreScript script;
         int position = 0;
 
-        HitScriptData(int docId, int groupId, ScoreScript script) {
+        HitScriptData(int docId, int groupId) {
             this.docId = docId;
             this.groupId = groupId;
-            this.script = script;
+        }
+    }
+
+    private static class LeafReaderScanner {
+        private int curReaderIx = -1;
+        private int curReaderEndDoc = 0;
+        private LeafReaderContext curReaderContext = null;
+        private final List<LeafReaderContext> readerContexts;
+
+        LeafReaderScanner(List<LeafReaderContext> readerContexts) {
+            this.readerContexts = readerContexts;
+        }
+
+        LeafReaderContext advance(int doc) {
+            // Find a segment that contains current document
+            while (doc >= curReaderEndDoc) {
+                curReaderIx++;
+                curReaderContext = readerContexts.get(curReaderIx);
+                curReaderEndDoc = curReaderContext.docBase + curReaderContext.reader().maxDoc();
+            }
+            return curReaderContext;
         }
     }
 
@@ -109,36 +126,34 @@ public class GroupingMixupRescorer implements Rescorer {
             return topDocs;
         }
 
-        // Sort by document ordinal to fetch group values
-        Arrays.sort(hits, 0, windowSize, DOC_COMPARATOR);
+        // Doc ids packed with their index in hits, sorted to scan the segments in doc order.
+        final long[] hitsWithIndices = new long[windowSize];
+        for (int hitIx = 0; hitIx < windowSize; hitIx++) {
+            ScoreDoc hit = hits[hitIx];
+            hitsWithIndices[hitIx] = ((long) hit.doc << 32) | hitIx;
+        }
+        Arrays.sort(hitsWithIndices);
 
         List<LeafReaderContext> readerContexts = searcher.getIndexReader().leaves();
-        int currentReaderIx = -1;
-        int currentReaderEndDoc = 0;
+        LeafReaderScanner currentReader = new LeafReaderScanner(readerContexts);
         LeafReaderContext currentReaderContext = null;
         SortedBinaryDocValues groupValues = null;
-        ScoreScript declineScript = null;
 
         final var groupIds = new BytesRefHash();
         final Map<Integer, HitScriptData> hitToScriptData = new HashMap<>();
 
-        for (int hitIx = 0; hitIx < windowSize; hitIx++) {
-            ScoreDoc hit = hits[hitIx];
+        for (int i = 0; i < windowSize; i++) {
+            final var hitWithIx = hitsWithIndices[i];
+            final var hitDoc = (int) (hitWithIx >> 32);
+
             LeafReaderContext prevReaderContext = currentReaderContext;
+            currentReaderContext = currentReader.advance(hitDoc);
 
-            // Find a segment that contains current document
-            while (hit.doc >= currentReaderEndDoc) {
-                currentReaderIx++;
-                currentReaderContext = readerContexts.get(currentReaderIx);
-                currentReaderEndDoc = currentReaderContext.docBase + currentReaderContext.reader().maxDoc();
-            }
-
-            int docId = hit.doc - currentReaderContext.docBase;
+            int docId = hitDoc - currentReaderContext.docBase;
             if (currentReaderContext != prevReaderContext) {
                 groupValues = rescoreCtx.groupingField
                     .load(currentReaderContext)
                     .getBytesValues();
-                declineScript = rescoreCtx.declineScript.newInstance(currentReaderContext);
             }
             BytesRef groupValue;
             if (groupValues.advanceExact(docId)) {
@@ -151,34 +166,40 @@ public class GroupingMixupRescorer implements Rescorer {
                 groupId = -groupId - 1;
             }
             hitToScriptData.put(
-                hit.doc,
-                new HitScriptData(docId, groupId, declineScript)
+                hitDoc,
+                new HitScriptData(docId, groupId)
             );
         }
 
-        // Sort by score to calculate a document position inside its group
-        Arrays.sort(hits, 0, windowSize, SCORE_DOC_COMPARATOR);
-
         // Calculate a document position inside its group
         final int[] groupPositions = new int[groupIds.size()];
-        for (int hitIx = 0; hitIx < windowSize; hitIx++) {
-            final var hit = hits[hitIx];
+        for (int i = 0; i < windowSize; i++) {
+            final var hit = hits[i];
             final var hitScriptData = hitToScriptData.get(hit.doc);
             hitScriptData.position = groupPositions[hitScriptData.groupId]++;
         }
 
-        // Sort by document ordinal again to be able to execute script.
-        // `setDocument` must be called with increased document ordinals!!!
-        Arrays.sort(hits, 0, windowSize, DOC_COMPARATOR);
-
-        for (int hitIx = 0; hitIx < windowSize; hitIx++) {
+        currentReader = new LeafReaderScanner(readerContexts);
+        currentReaderContext = null;
+        ScoreScript declineScript = null;
+        for (int i = 0; i < windowSize; i++) {
+            final var hitIx = (int) hitsWithIndices[i];
             ScoreDoc hit = hits[hitIx];
+
+            LeafReaderContext prevReaderContext = currentReaderContext;
+            currentReaderContext = currentReader.advance(hit.doc);
+
+            int docId = hit.doc - currentReaderContext.docBase;
+            if (currentReaderContext != prevReaderContext) {
+                declineScript = rescoreCtx.declineScript.newInstance(currentReaderContext);
+            }
+
             // Calculate new score
             HitScriptData hitScriptData = hitToScriptData.get(hit.doc);
-            hitScriptData.script.setDocument(hitScriptData.docId);
-            Map<String, Object> scriptParams = hitScriptData.script.getParams();
+            declineScript.setDocument(hitScriptData.docId);
+            Map<String, Object> scriptParams = declineScript.getParams();
             scriptParams.put(POSITION_PARAMETER_NAME, boxedPosition(hitScriptData.position));
-            hit.score = hit.score * (float) hitScriptData.script.execute(null);
+            hit.score = hit.score * (float) declineScript.execute(null);
         }
 
         // Finally sort hits by new scores
