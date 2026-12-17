@@ -191,14 +191,16 @@ public class GroupingMixupRescorer implements Rescorer {
         Arrays.sort(hits, 0, windowSize, SCORE_DOC_COMPARATOR);
         float minRescoredScore = hits[windowSize - 1].score;
 
-        // Decrease scores for hits that were not rescored.
-        // We must do that to satisfy OpenSearch's assertion
+        // Shift scores of hits that were not rescored so the top one meets the last rescored hit.
+        // We must do that to satisfy OpenSearch's assertion that hits are sorted by score.
+        // The subtraction can round up when the scores are far apart, so cap the result:
+        // the order is kept because subtracting the same value never reorders floats.
         if (hits.length > windowSize) {
             float maxNonRescoredScore = hits[windowSize].score;
             float deltaScore = maxNonRescoredScore - minRescoredScore;
             for (int i = windowSize; i < hits.length; i++) {
                 ScoreDoc hit = hits[i];
-                hit.score -= deltaScore;
+                hit.score = Math.min(hit.score - deltaScore, minRescoredScore);
             }
         }
 
