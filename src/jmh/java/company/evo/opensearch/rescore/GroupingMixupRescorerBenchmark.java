@@ -37,14 +37,14 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
  * One {@code rescore()} call on a window of hits, as {@code grouping_mixup} runs it on each shard.
- * BASELINE returns the TopDocs unchanged, so the rescorer's own cost is the difference between the two.
- * The TopDocs copy is part of the measured op for both (the rescorer sorts the array in place).
+ * The TopDocs copy is part of the measured operation (the rescorer sorts the array in place).
  *
  * The decline script is the plugin's own {@code position_recip} script (the cheapest possible script).
  * Painless decline scripts are not run here; {@code scriptCost} adds a fixed amount of work per execution instead.
@@ -59,7 +59,7 @@ public class GroupingMixupRescorerBenchmark {
 
     public enum GroupField { INT, KEYWORD }
 
-    /** Typical rescore windows. */
+    /** Number of segments in the index. */
     @Param({"10", "1"})
     public int numSegments;
 
@@ -134,6 +134,10 @@ public class GroupingMixupRescorerBenchmark {
 
     @Benchmark
     public TopDocs rescore() throws IOException {
+        final var topDocs = new TopDocs(
+            this.topDocs.totalHits,
+            Arrays.copyOf(this.topDocs.scoreDocs, this.topDocs.scoreDocs.length)
+        );
         return GroupingMixupRescorer.INSTANCE.rescore(topDocs, index.searcher, ctx);
     }
 }
