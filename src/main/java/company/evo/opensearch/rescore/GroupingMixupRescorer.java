@@ -156,17 +156,8 @@ public class GroupingMixupRescorer implements Rescorer {
             );
         }
 
-        // Sort by a group value
-        Arrays.sort(hits, 0, windowSize, (a, b) -> {
-            final int cmp = Integer.compare(
-                hitToScriptData.get(a.doc).groupId,
-                hitToScriptData.get(b.doc).groupId
-            );
-            if (cmp == 0) {
-                return SCORE_DOC_COMPARATOR.compare(a, b);
-            }
-            return cmp;
-        });
+        // Sort by score to calculate a document position inside its group
+        Arrays.sort(hits, 0, windowSize, SCORE_DOC_COMPARATOR);
 
         // Calculate a document position inside its group
         final int[] groupPositions = new int[groupIds.size()];
