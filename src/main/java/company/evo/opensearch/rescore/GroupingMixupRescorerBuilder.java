@@ -41,6 +41,7 @@ public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupR
     public static final String NAME = "grouping_mixup";
     private static ParseField GROUPING_FIELD_FIELD = new ParseField("field", "group_field");
     private static ParseField RESCORE_SCRIPT_FIELD = new ParseField("rescore_script", "decline_script");
+    private static ParseField EXECUTION_HINT_FIELD = new ParseField("execution_hint");
 
     private static final ConstructingObjectParser<GroupingMixupRescorerBuilder, Void> PARSER =
            new ConstructingObjectParser<>(
@@ -50,10 +51,15 @@ public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupR
     static {
         PARSER.declareString(ConstructingObjectParser.constructorArg(), GROUPING_FIELD_FIELD);
         PARSER.declareObject(ConstructingObjectParser.constructorArg(), (p, c) -> Script.parse(p), RESCORE_SCRIPT_FIELD);
+        PARSER.declareString(
+            (builder, hint) -> builder.executionHint(ExecutionHint.fromString(hint)), EXECUTION_HINT_FIELD
+        );
     }
 
     private final String groupByField;
     private final Script rescoreScript;
+    /** {@code null} when not set in the request: {@link ExecutionHint#DEFAULT} is used. */
+    private ExecutionHint executionHint;
 
     GroupingMixupRescorerBuilder(String groupByField, Script rescoreScript) {
         super();
@@ -65,12 +71,24 @@ public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupR
         super(in);
         this.groupByField = in.readString();
         this.rescoreScript = new Script(in);
+        final String executionHint = in.readOptionalString();
+        this.executionHint = executionHint != null ? ExecutionHint.fromString(executionHint) : null;
+    }
+
+    GroupingMixupRescorerBuilder executionHint(ExecutionHint executionHint) {
+        this.executionHint = executionHint;
+        return this;
+    }
+
+    ExecutionHint executionHint() {
+        return executionHint;
     }
 
     @Override
     public void doWriteTo(StreamOutput out) throws IOException {
         out.writeString(groupByField);
         rescoreScript.writeTo(out);
+        out.writeOptionalString(executionHint != null ? executionHint.toString() : null);
     }
 
     @Override
@@ -78,6 +96,9 @@ public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupR
         builder.startObject(NAME);
         builder.field(GROUPING_FIELD_FIELD.getPreferredName(), groupByField);
         builder.field(RESCORE_SCRIPT_FIELD.getPreferredName(), rescoreScript);
+        if (executionHint != null) {
+            builder.field(EXECUTION_HINT_FIELD.getPreferredName(), executionHint.toString());
+        }
         builder.endObject();
     }
 
@@ -97,7 +118,12 @@ public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupR
                 this.groupByField == null ? null : context.getForField(context.fieldMapper(this.groupByField));
         ScoreScript.LeafFactory scriptFactory = context.compile(rescoreScript, ScoreScript.CONTEXT)
                 .newFactory(rescoreScript.getParams(), context.lookup(), context.searcher());
-        return new GroupingMixupRescorer.Context(windowSize, groupingField, scriptFactory);
+        return new GroupingMixupRescorer.Context(
+            windowSize,
+            groupingField,
+            scriptFactory,
+            executionHint != null ? executionHint : ExecutionHint.DEFAULT
+        );
     }
 
     @Override
@@ -107,12 +133,13 @@ public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupR
         }
         GroupingMixupRescorerBuilder other = (GroupingMixupRescorerBuilder) obj;
         return groupByField.equals(other.groupByField)
-                && rescoreScript.equals(other.rescoreScript);
+                && rescoreScript.equals(other.rescoreScript)
+                && executionHint == other.executionHint;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), groupByField, rescoreScript);
+        return Objects.hash(super.hashCode(), groupByField, rescoreScript, executionHint);
     }
 
     public static GroupingMixupRescorerBuilder fromXContent(XContentParser parser)

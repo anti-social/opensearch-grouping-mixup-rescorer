@@ -264,3 +264,28 @@ rescore:
         params.pos < 4 ? (1 / (params.pos + 2) + 0.5) : (1 / (params.pos + 1))
 '
 ```
+
+## Execution hint
+
+For a `keyword` grouping field you can choose how hits are grouped, as with `execution_hint`
+of the `terms` aggregation:
+
+- `map` (default) groups by the values themselves. Nothing is built after a refresh, but every search is slower.
+- `global_ordinals` groups by global ordinals of the field. This is the fastest way,
+  but global ordinals have to be built after every refresh. They are cached until the next refresh,
+  so the first search after a refresh pays for it, and the more distinct values the field has, the more it costs.
+  Set `eager_global_ordinals: true` in the field mapping to build them during the refresh instead.
+  It works best for indices that are rarely refreshed, for example force merged and never updated.
+
+```yaml
+rescore:
+  window_size: 1000
+  grouping_mixup:
+    group_field: manufacturer
+    execution_hint: global_ordinals
+    decline_script:
+      lang: grouping_mixup_scripts
+      source: position_recip
+```
+
+Numeric grouping fields have no ordinals, so the hint has no effect on them.

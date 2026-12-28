@@ -22,8 +22,10 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.ScoreDoc;
@@ -35,6 +37,7 @@ import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.index.fielddata.IndexFieldData;
 import org.opensearch.index.fielddata.IndexFieldDataCache;
 import org.opensearch.index.fielddata.IndexNumericFieldData;
+import org.opensearch.index.fielddata.LeafFieldData;
 import org.opensearch.index.fielddata.plain.AbstractLeafOrdinalsFieldData;
 import org.opensearch.index.fielddata.plain.SortedNumericIndexFieldData;
 import org.opensearch.index.fielddata.plain.SortedSetOrdinalsIndexFieldData;
@@ -42,7 +45,9 @@ import org.opensearch.search.aggregations.support.CoreValuesSourceType;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * In-memory Lucene index shaped like a product index: many segments, a group field
@@ -132,15 +137,55 @@ public final class BenchIndex implements AutoCloseable {
         return new SortedNumericIndexFieldData(GROUP_INT, IndexNumericFieldData.NumericType.INT);
     }
 
-    /** Same field data class as a `keyword` mapping, without eager global ordinals (the plugin never uses them). */
+    /**
+     * Same field data class as a `keyword` mapping. Global ordinals are kept between calls, as the node's
+     * field data cache keeps them until the next refresh.
+     */
     public static IndexFieldData<?> keywordGroupFieldData() {
         return new SortedSetOrdinalsIndexFieldData(
-            new IndexFieldDataCache.None(),
+            new GlobalOrdinalsCache(),
             GROUP_KW,
             CoreValuesSourceType.BYTES,
             new NoneCircuitBreakerService(),
             AbstractLeafOrdinalsFieldData.DEFAULT_SCRIPT_FUNCTION
         );
+    }
+
+    /** Caches global field data per top level reader; segment field data is not cached, like doc values. */
+    private static final class GlobalOrdinalsCache implements IndexFieldDataCache {
+        private final Map<IndexReader.CacheKey, IndexFieldData.Global<?>> globals = new ConcurrentHashMap<>();
+
+        @Override
+        public <FD extends LeafFieldData, IFD extends IndexFieldData<FD>> FD load(
+            LeafReaderContext context, IFD indexFieldData
+        ) throws Exception {
+            return indexFieldData.loadDirect(context);
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <FD extends LeafFieldData, IFD extends IndexFieldData.Global<FD>> IFD load(
+            DirectoryReader reader, IFD indexFieldData
+        ) throws Exception {
+            final var key = reader.getReaderCacheHelper().getKey();
+            final var cached = globals.get(key);
+            if (cached != null) {
+                return (IFD) cached;
+            }
+            final IFD global = (IFD) indexFieldData.loadGlobalDirect(reader);
+            globals.put(key, global);
+            return global;
+        }
+
+        @Override
+        public void clear() {
+            globals.clear();
+        }
+
+        @Override
+        public void clear(String fieldName) {
+            globals.clear();
+        }
     }
 
     @Override

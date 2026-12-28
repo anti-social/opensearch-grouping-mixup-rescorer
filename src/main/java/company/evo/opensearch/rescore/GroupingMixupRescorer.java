@@ -21,7 +21,9 @@ package company.evo.opensearch.rescore;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.IndexSearcher;
@@ -29,7 +31,10 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefHash;
+import org.opensearch.common.util.BigArrays;
+import org.opensearch.common.util.LongHash;
 import org.opensearch.index.fielddata.IndexFieldData;
+import org.opensearch.index.fielddata.IndexOrdinalsFieldData;
 import org.opensearch.index.fielddata.SortedBinaryDocValues;
 import org.opensearch.script.ScoreScript;
 import org.opensearch.search.rescore.RescoreContext;
@@ -99,6 +104,105 @@ public class GroupingMixupRescorer implements Rescorer {
         return Double.valueOf(position);
     }
 
+    /**
+     * Global ordinals of the grouping field, or {@code null} when it has no ordinals (numeric fields)
+     * or the execution hint asks to group by values.
+     * They are cached by the node's field data cache until the next refresh, so only the first search
+     * after a refresh builds them (unless the field has {@code eager_global_ordinals}).
+     */
+    private static IndexOrdinalsFieldData globalOrdinals(Context rescoreCtx, IndexSearcher searcher) {
+        if (rescoreCtx.executionHint == ExecutionHint.GLOBAL_ORDINALS
+            && rescoreCtx.groupingField instanceof IndexOrdinalsFieldData ordinalsField
+            && searcher.getIndexReader() instanceof DirectoryReader reader) {
+            return ordinalsField.loadGlobal(reader);
+        }
+        return null;
+    }
+
+    /**
+     * Fills {@code hitGroupIds} with dense group ids, built from the global ordinal of the first value
+     * of every hit, and returns the number of groups. Hits must be in doc order.
+     */
+    private static int groupByGlobalOrdinals(
+        IndexOrdinalsFieldData globalOrdinals,
+        List<LeafReaderContext> readerContexts,
+        long[] hitsWithIndices,
+        int[] hitGroupIds
+    ) throws IOException {
+        try (var groupIds = new LongHash(hitGroupIds.length, BigArrays.NON_RECYCLING_INSTANCE)) {
+            final var scanner = new LeafReaderScanner(readerContexts);
+            LeafReaderContext readerContext = null;
+            SortedSetDocValues ordinals = null;
+            long missingOrd = -1;
+            for (final long hitWithIx : hitsWithIndices) {
+                final var hitIx = (int) hitWithIx;
+                final var hitDoc = (int) (hitWithIx >> 32);
+
+                final var prevReaderContext = readerContext;
+                readerContext = scanner.advance(hitDoc);
+                if (readerContext != prevReaderContext) {
+                    ordinals = globalOrdinals.load(readerContext).getOrdinalsValues();
+                    if (prevReaderContext == null) {
+                        missingOrd = emptyTermOrd(ordinals);
+                    }
+                }
+                final int docId = hitDoc - readerContext.docBase;
+                final long ord = ordinals.advanceExact(docId) ? ordinals.nextOrd() : missingOrd;
+                long groupId = groupIds.add(ord);
+                if (groupId < 0) {
+                    groupId = -groupId - 1;
+                }
+                hitGroupIds[hitIx] = (int) groupId;
+            }
+            return (int) groupIds.size();
+        }
+    }
+
+    /**
+     * A hit without a value is in the same group as the empty term, as when grouping by values.
+     * The empty term sorts first, so it can only have global ordinal 0; {@code -1} if there is no such term.
+     */
+    private static long emptyTermOrd(SortedSetDocValues ordinals) throws IOException {
+        if (ordinals.getValueCount() > 0 && ordinals.lookupOrd(0).length == 0) {
+            return 0;
+        }
+        return -1;
+    }
+
+    /**
+     * Fills {@code hitGroupIds} with dense group ids, built from the first value of every hit as bytes,
+     * and returns the number of groups. Hits must be in doc order.
+     */
+    private static int groupByValues(
+        IndexFieldData<?> groupingField,
+        List<LeafReaderContext> readerContexts,
+        long[] hitsWithIndices,
+        int[] hitGroupIds
+    ) throws IOException {
+        final var groupIds = new BytesRefHash();
+        final var scanner = new LeafReaderScanner(readerContexts);
+        LeafReaderContext readerContext = null;
+        SortedBinaryDocValues groupValues = null;
+        for (final long hitWithIx : hitsWithIndices) {
+            final var hitIx = (int) hitWithIx;
+            final var hitDoc = (int) (hitWithIx >> 32);
+
+            final var prevReaderContext = readerContext;
+            readerContext = scanner.advance(hitDoc);
+            if (readerContext != prevReaderContext) {
+                groupValues = groupingField.load(readerContext).getBytesValues();
+            }
+            final int docId = hitDoc - readerContext.docBase;
+            final BytesRef groupValue = groupValues.advanceExact(docId) ? groupValues.nextValue() : MISSING_GROUP_VALUE;
+            var groupId = groupIds.add(groupValue);
+            if (groupId < 0) {
+                groupId = -groupId - 1;
+            }
+            hitGroupIds[hitIx] = groupId;
+        }
+        return groupIds.size();
+    }
+
     @Override
     public TopDocs rescore(TopDocs topDocs, IndexSearcher searcher, RescoreContext rescoreContext)
         throws IOException
@@ -125,49 +229,21 @@ public class GroupingMixupRescorer implements Rescorer {
         Arrays.sort(hitsWithIndices);
 
         List<LeafReaderContext> readerContexts = searcher.getIndexReader().leaves();
-        LeafReaderScanner currentReader = new LeafReaderScanner(readerContexts);
-        LeafReaderContext currentReaderContext = null;
-        SortedBinaryDocValues groupValues = null;
-
-        final var groupIds = new BytesRefHash();
         final var hitGroupIds = new int[windowSize];
-
-        for (int i = 0; i < windowSize; i++) {
-            final var hitWithIx = hitsWithIndices[i];
-            final var hitIx = (int) hitWithIx;
-            final var hitDoc = (int) (hitWithIx >> 32);
-
-            LeafReaderContext prevReaderContext = currentReaderContext;
-            currentReaderContext = currentReader.advance(hitDoc);
-
-            int docId = hitDoc - currentReaderContext.docBase;
-            if (currentReaderContext != prevReaderContext) {
-                groupValues = rescoreCtx.groupingField
-                    .load(currentReaderContext)
-                    .getBytesValues();
-            }
-            BytesRef groupValue;
-            if (groupValues.advanceExact(docId)) {
-                groupValue = groupValues.nextValue();
-            } else {
-                groupValue = MISSING_GROUP_VALUE;
-            }
-            var groupId = groupIds.add(groupValue);
-            if (groupId < 0) {
-                groupId = -groupId - 1;
-            }
-            hitGroupIds[hitIx] = groupId;
-        }
+        final IndexOrdinalsFieldData globalOrdinals = globalOrdinals(rescoreCtx, searcher);
+        final int numGroups = globalOrdinals != null
+            ? groupByGlobalOrdinals(globalOrdinals, readerContexts, hitsWithIndices, hitGroupIds)
+            : groupByValues(rescoreCtx.groupingField, readerContexts, hitsWithIndices, hitGroupIds);
 
         // Calculate a document position inside its group.
-        final var groupPositions = new int[groupIds.size()];
+        final var groupPositions = new int[numGroups];
         final var positions = new int[windowSize];
         for (int hitIx = 0; hitIx < windowSize; hitIx++) {
             positions[hitIx] = groupPositions[hitGroupIds[hitIx]]++;
         }
 
-        currentReader = new LeafReaderScanner(readerContexts);
-        currentReaderContext = null;
+        final var currentReader = new LeafReaderScanner(readerContexts);
+        LeafReaderContext currentReaderContext = null;
         ScoreScript declineScript = null;
         for (int i = 0; i < windowSize; i++) {
             final var hitWithIx = hitsWithIndices[i];
@@ -224,11 +300,22 @@ public class GroupingMixupRescorer implements Rescorer {
     static class Context extends RescoreContext {
         private IndexFieldData<?> groupingField;
         private final ScoreScript.LeafFactory declineScript;
+        final ExecutionHint executionHint;
 
         Context(int windowSize, IndexFieldData<?> groupingField, ScoreScript.LeafFactory declineScript) {
+            this(windowSize, groupingField, declineScript, ExecutionHint.DEFAULT);
+        }
+
+        Context(
+            int windowSize,
+            IndexFieldData<?> groupingField,
+            ScoreScript.LeafFactory declineScript,
+            ExecutionHint executionHint
+        ) {
             super(windowSize, GroupingMixupRescorer.INSTANCE);
             this.groupingField = groupingField;
             this.declineScript = declineScript;
+            this.executionHint = executionHint;
         }
     }
 }
