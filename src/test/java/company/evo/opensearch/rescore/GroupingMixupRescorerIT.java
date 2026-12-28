@@ -253,6 +253,31 @@ public class GroupingMixupRescorerIT extends OpenSearchIntegTestCase {
         assertOrderedSearchHitScores(resp, 0.5817466F, 0.2326797F, 0.20106307F, 0.20106307F);
     }
 
+    /** A keyword field is grouped the same way by both execution hints, and as the same values in a numeric field. */
+    public void testRescoringByKeywordWithExecutionHints() throws IOException {
+        createIndexAndPopulateDocs();
+
+        for (ExecutionHint hint : ExecutionHint.values()) {
+            SearchResponse resp = client().prepareSearch()
+                    .setQuery(queryBuilder)
+                    .setRescorer(
+                            new GroupingMixupRescorerBuilder(
+                                    "company",
+                                    new Script(
+                                            ScriptType.INLINE,
+                                            "grouping_mixup_scripts",
+                                            "position_recip",
+                                            Collections.emptyMap()))
+                                    .executionHint(hint)
+                                    .windowSize(5))
+                    .execute()
+                    .actionGet();
+            assertHitCount(resp, 4);
+            assertOrderedSearchHits(resp, "1", "4", "2", "3");
+            assertOrderedSearchHitScores(resp, 0.5817465F, 0.2326796F, 0.2226915F, 0.2010630F);
+        }
+    }
+
     private void createIndexAndPopulateDocs() throws IOException {
         assertAcked(prepareCreate("test")
                 .setSettings(Settings.builder().put(SETTING_NUMBER_OF_SHARDS, 1))
@@ -265,27 +290,33 @@ public class GroupingMixupRescorerIT extends OpenSearchIntegTestCase {
                                 .startObject("company_id")
                                 .field("type", "integer")
                                 .endObject()
+                                .startObject("company")
+                                .field("type", "keyword")
+                                .endObject()
                                 .endObject().endObject()));
 
         client().prepareIndex("test")
                 .setId("1")
                 .setSource(
                         "name", "the quick brown fox",
-                        "company_id", 1)
+                        "company_id", 1,
+                        "company", "one")
                 .execute()
                 .actionGet();
         client().prepareIndex("test")
                 .setId("2")
                 .setSource(
                         "name", "the quick lazy huge fox jumps over the tree",
-                        "company_id", 2)
+                        "company_id", 2,
+                        "company", "two")
                 .execute()
                 .actionGet();
         client().prepareIndex("test")
                 .setId("3")
                 .setSource(
                         "name", "quick huge brown fox",
-                        "company_id", 1)
+                        "company_id", 1,
+                        "company", "one")
                 .execute()
                 .actionGet();
         client().prepareIndex("test")

@@ -62,11 +62,14 @@ public class GroupingMixupRescorerBuilderTests extends AbstractWireSerializingTe
     protected GroupingMixupRescorerBuilder createTestInstance() {
         String groupingField = randomAlphaOfLength(5);
         Map<String, Object> scriptParams = new HashMap<>();
-        return new GroupingMixupRescorerBuilder(
+        GroupingMixupRescorerBuilder builder = new GroupingMixupRescorerBuilder(
                 groupingField,
                 new Script(ScriptType.INLINE, "grouping_mixup_scripts", "position_recip", scriptParams)
-        )
-                .windowSize(between(0, Integer.MAX_VALUE));
+        );
+        if (randomBoolean()) {
+            builder.executionHint(randomFrom(ExecutionHint.values()));
+        }
+        return builder.windowSize(between(0, Integer.MAX_VALUE));
     }
 
     @Override
@@ -90,6 +93,60 @@ public class GroupingMixupRescorerBuilderTests extends AbstractWireSerializingTe
         rescorerBuilder.toXContent(contentBuilder, null);
         String serializedJson = BytesReference.bytes(contentBuilder).utf8ToString();
         assertEquals(json, serializedJson);
+    }
+
+    public void testSerializationDeserializationWithExecutionHint() throws IOException {
+        for (String hint : new String[] {"global_ordinals", "map"}) {
+            String json = "{" +
+                    "\"window_size\":5000," +
+                    "\"grouping_mixup\":{" +
+                        "\"field\":\"manufacturer\"," +
+                        "\"rescore_script\":{" +
+                            "\"source\":\"position_recip\"," +
+                            "\"lang\":\"grouping_mixup_scripts\"" +
+                        "}," +
+                        "\"execution_hint\":\"" + hint + "\"" +
+                    "}}";
+            XContentParser parser = createParser(JsonXContent.jsonXContent, json);
+            assertEquals(XContentParser.Token.START_OBJECT, parser.nextToken());
+            GroupingMixupRescorerBuilder rescorerBuilder =
+                    (GroupingMixupRescorerBuilder) RescorerBuilder.parseFromXContent(parser);
+            assertEquals(ExecutionHint.fromString(hint), rescorerBuilder.executionHint());
+            XContentBuilder contentBuilder = JsonXContent.contentBuilder();
+            rescorerBuilder.toXContent(contentBuilder, null);
+            assertEquals(json, BytesReference.bytes(contentBuilder).utf8ToString());
+        }
+    }
+
+    public void testUnknownExecutionHintIsRejected() throws IOException {
+        String json = "{\"grouping_mixup\":{" +
+                "\"field\":\"manufacturer\"," +
+                "\"rescore_script\":{\"source\":\"position_recip\",\"lang\":\"grouping_mixup_scripts\"}," +
+                "\"execution_hint\":\"global_ordinals_hash\"" +
+                "}}";
+        XContentParser parser = createParser(JsonXContent.jsonXContent, json);
+        assertEquals(XContentParser.Token.START_OBJECT, parser.nextToken());
+        Exception e = expectThrows(Exception.class, () -> RescorerBuilder.parseFromXContent(parser));
+        Throwable cause = e;
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        assertEquals(
+                "Unknown `execution_hint`: [global_ordinals_hash], expected any of [global_ordinals, map]",
+                cause.getMessage()
+        );
+    }
+
+    public void testEqualsAndHashCodeDifferWhenOnlyExecutionHintDiffers() {
+        GroupingMixupRescorerBuilder a = new GroupingMixupRescorerBuilder("brand", positionScript(new HashMap<>()));
+        GroupingMixupRescorerBuilder b = new GroupingMixupRescorerBuilder("brand", positionScript(new HashMap<>()))
+                .executionHint(ExecutionHint.MAP);
+        GroupingMixupRescorerBuilder c = new GroupingMixupRescorerBuilder("brand", positionScript(new HashMap<>()))
+                .executionHint(ExecutionHint.GLOBAL_ORDINALS);
+        assertNotEquals(a, b);
+        assertNotEquals(a.hashCode(), b.hashCode());
+        assertNotEquals(b, c);
+        assertNotEquals(b.hashCode(), c.hashCode());
     }
 
     private static Script positionScript(Map<String, Object> params) {
@@ -149,8 +206,13 @@ public class GroupingMixupRescorerBuilderTests extends AbstractWireSerializingTe
         RescoreContext context = builder.innerBuildContext(42, shardContext);
 
         assertEquals(42, context.getWindowSize());
+        assertEquals(ExecutionHint.MAP, ((GroupingMixupRescorer.Context) context).executionHint);
         verify(shardContext).fieldMapper("brand");
         verify(shardContext).getForField(fieldType);
         verify(factory).newFactory(params, lookup, null);
+
+        builder.executionHint(ExecutionHint.GLOBAL_ORDINALS);
+        RescoreContext ordinalsContext = builder.innerBuildContext(42, shardContext);
+        assertEquals(ExecutionHint.GLOBAL_ORDINALS, ((GroupingMixupRescorer.Context) ordinalsContext).executionHint);
     }
 }

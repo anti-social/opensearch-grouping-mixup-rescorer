@@ -57,7 +57,12 @@ import java.util.concurrent.TimeUnit;
 @State(Scope.Benchmark)
 public class GroupingMixupRescorerBenchmark {
 
-    public enum GroupField { INT, KEYWORD }
+    /**
+     * KEYWORD groups by the values ({@code execution_hint: map}), so it builds nothing.
+     * KEYWORD_ORDINALS groups by global ordinals ({@code execution_hint: global_ordinals}), built once and kept
+     * between ops, as the node's field data cache does.
+     */
+    public enum GroupField { INT, KEYWORD, KEYWORD_ORDINALS }
 
     /** Number of segments in the index. */
     @Param({"10", "1"})
@@ -70,7 +75,7 @@ public class GroupingMixupRescorerBenchmark {
     @Param({"1000"})
     public int numGroups;
 
-    @Param({"INT", "KEYWORD"})
+    @Param({"INT", "KEYWORD", "KEYWORD_ORDINALS"})
     public GroupField groupField;
 
     private BenchIndex index;
@@ -80,11 +85,15 @@ public class GroupingMixupRescorerBenchmark {
     @Setup(Level.Trial)
     public void setup() throws IOException {
         index = new BenchIndex(500_000, numSegments, windowSize, numGroups, 0.05, 42);
-        final IndexFieldData<?> fieldData = groupField == GroupField.INT
-            ? BenchIndex.intGroupFieldData()
-            : BenchIndex.keywordGroupFieldData();
+        final IndexFieldData<?> fieldData = switch (groupField) {
+            case INT -> BenchIndex.intGroupFieldData();
+            case KEYWORD, KEYWORD_ORDINALS -> BenchIndex.keywordGroupFieldData();
+        };
+        final ExecutionHint executionHint = groupField == GroupField.KEYWORD_ORDINALS
+            ? ExecutionHint.GLOBAL_ORDINALS
+            : ExecutionHint.MAP;
         final ScoreScript.LeafFactory declineScript = positionRecipLeafFactory(index);
-        ctx = new GroupingMixupRescorer.Context(windowSize, fieldData, declineScript);
+        ctx = new GroupingMixupRescorer.Context(windowSize, fieldData, declineScript, executionHint);
         topDocs = index.topDocs();
     }
 

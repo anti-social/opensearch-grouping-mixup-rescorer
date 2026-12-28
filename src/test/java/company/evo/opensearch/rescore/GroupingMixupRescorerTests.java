@@ -41,6 +41,7 @@ import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.index.fielddata.IndexFieldData;
 import org.opensearch.index.fielddata.IndexFieldDataCache;
 import org.opensearch.index.fielddata.IndexNumericFieldData;
+import org.opensearch.index.fielddata.LeafFieldData;
 import org.opensearch.index.fielddata.plain.AbstractLeafOrdinalsFieldData;
 import org.opensearch.index.fielddata.plain.SortedNumericIndexFieldData;
 import org.opensearch.index.fielddata.plain.SortedSetOrdinalsIndexFieldData;
@@ -316,11 +317,34 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
 
     /** A document without a value is in the same group as a document with the empty term. */
     public void testMissingKeywordIsEmptyTermGroup() throws IOException {
-        try (var index = index(seg(doc(kw("")), doc(), doc(kw("x")), doc()))) {
-            final TopDocs result = index.rescore(
-                topDocs(hit(0, 8F), hit(1, 6F), hit(2, 4F), hit(3, 2F)), keywordData(), 100, halves());
-            // group "": docs 0, 1, 3 -> 8, 3, 0.5; group "x": doc 2 -> 4
-            assertHits(result, hit(0, 8F), hit(2, 4F), hit(1, 3F), hit(3, 0.5F));
+        for (ExecutionHint hint : ExecutionHint.values()) {
+            try (var index = index(seg(doc(kw("")), doc(), doc(kw("x")), doc()))) {
+                final TopDocs result = index.rescore(
+                    topDocs(hit(0, 8F), hit(1, 6F), hit(2, 4F), hit(3, 2F)), keywordData(), 100, halves(), hint);
+                // group "": docs 0, 1, 3 -> 8, 3, 0.5; group "x": doc 2 -> 4
+                assertHits(result, hit(0, 8F), hit(2, 4F), hit(1, 3F), hit(3, 0.5F));
+            }
+        }
+    }
+
+    /**
+     * Across segments too: a document without a value in one segment is in the same group as the empty term
+     * in another one, and without any empty term the documents without a value form their own group.
+     */
+    public void testMissingKeywordIsEmptyTermGroupAcrossSegments() throws IOException {
+        for (ExecutionHint hint : ExecutionHint.values()) {
+            try (var index = index(seg(doc(), doc(kw("x"))), seg(doc(kw("")), doc()))) {
+                final TopDocs result = index.rescore(
+                    topDocs(hit(0, 8F), hit(1, 6F), hit(2, 4F), hit(3, 2F)), keywordData(), 100, halves(), hint);
+                // group "": docs 0, 2, 3 -> 8, 2, 0.5; group "x": doc 1 -> 6
+                assertHits(result, hit(0, 8F), hit(1, 6F), hit(2, 2F), hit(3, 0.5F));
+            }
+            try (var index = index(seg(doc(), doc(kw("x"))), seg(doc(kw("y")), doc()))) {
+                final TopDocs result = index.rescore(
+                    topDocs(hit(0, 8F), hit(1, 6F), hit(2, 4F), hit(3, 2F)), keywordData(), 100, halves(), hint);
+                // missing: docs 0, 3 -> 8, 1; "x": doc 1 -> 6; "y": doc 2 -> 4
+                assertHits(result, hit(0, 8F), hit(1, 6F), hit(2, 4F), hit(3, 1F));
+            }
         }
     }
 
@@ -497,6 +521,79 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
         }
     }
 
+    // ---------------------------------------------------------------- execution hint
+
+    /** Both execution hints group a keyword field the same way: across segments, with the empty term and missing values. */
+    public void testExecutionHintsGroupTheSame() throws IOException {
+        try (var index = index(
+            seg(doc(kw("b")), doc(), doc(kw("a")), doc(kw("b"))),
+            seg(doc(kw("")), doc(kw("a")), doc()),
+            seg(doc(kw("b")), doc(kw("c")))
+        )) {
+            final ScoreDoc[] hits = new ScoreDoc[9];
+            for (int i = 0; i < hits.length; i++) {
+                hits[i] = hit(i, 20F - i);
+            }
+            final TopDocs byOrdinals = index.rescore(
+                topDocs(copy(hits)), keywordData(), 100, halves(), ExecutionHint.GLOBAL_ORDINALS);
+            final TopDocs byValues = index.rescore(topDocs(copy(hits)), keywordData(), 100, halves(), ExecutionHint.MAP);
+            // "b": docs 0, 3, 7; "": docs 1, 4, 6; "a": docs 2, 5; "c": doc 8
+            assertHits(byOrdinals,
+                hit(0, 20F), hit(1, 19F), hit(2, 18F), hit(8, 12F), hit(3, 8.5F),
+                hit(4, 8F), hit(5, 7.5F), hit(6, 3.5F), hit(7, 3.25F)
+            );
+            assertEquals(dump(byOrdinals.scoreDocs), dump(byValues.scoreDocs));
+        }
+    }
+
+    /** Only the {@code global_ordinals} hint loads global ordinals. */
+    public void testOnlyGlobalOrdinalsHintLoadsGlobalOrdinals() throws IOException {
+        try (var index = index(seg(doc(kw("a"))), seg(doc(kw("a"))))) {
+            for (ExecutionHint hint : ExecutionHint.values()) {
+                final var cache = new CountingGlobalOrdinalsCache();
+                final TopDocs result = index.rescore(
+                    topDocs(hit(0, 8F), hit(1, 6F)), keywordData(FIELD, cache), 100, halves(), hint);
+                assertHits(hint.toString(), result, hit(0, 8F), hit(1, 3F));
+                assertEquals(hint.toString(), hint == ExecutionHint.GLOBAL_ORDINALS ? 1 : 0, cache.globalLoads);
+            }
+        }
+    }
+
+    /** Counts global field data loads and caches nothing. */
+    private static final class CountingGlobalOrdinalsCache implements IndexFieldDataCache {
+        int globalLoads = 0;
+
+        @Override
+        public <FD extends LeafFieldData, IFD extends IndexFieldData<FD>> FD load(
+            LeafReaderContext context, IFD indexFieldData
+        ) throws Exception {
+            return indexFieldData.loadDirect(context);
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <FD extends LeafFieldData, IFD extends IndexFieldData.Global<FD>> IFD load(
+            DirectoryReader reader, IFD indexFieldData
+        ) throws Exception {
+            globalLoads++;
+            return (IFD) indexFieldData.loadGlobalDirect(reader);
+        }
+
+        @Override
+        public void clear() {}
+
+        @Override
+        public void clear(String fieldName) {}
+    }
+
+    private static ScoreDoc[] copy(ScoreDoc[] hits) {
+        final ScoreDoc[] copy = new ScoreDoc[hits.length];
+        for (int i = 0; i < hits.length; i++) {
+            copy[i] = new ScoreDoc(hits[i].doc, hits[i].score);
+        }
+        return copy;
+    }
+
     // ---------------------------------------------------------------- scale
 
     /** One group of 3000 hits in several segments: positions far above any small-number cache are right. */
@@ -613,8 +710,12 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
     }
 
     private static IndexFieldData<?> keywordData(String field) {
+        return keywordData(field, new IndexFieldDataCache.None());
+    }
+
+    private static IndexFieldData<?> keywordData(String field, IndexFieldDataCache cache) {
         return new SortedSetOrdinalsIndexFieldData(
-            new IndexFieldDataCache.None(),
+            cache,
             field,
             CoreValuesSourceType.BYTES,
             new NoneCircuitBreakerService(),
@@ -757,7 +858,13 @@ public class GroupingMixupRescorerTests extends OpenSearchTestCase {
         TopDocs rescore(
             TopDocs topDocs, IndexFieldData<?> fieldData, int window, ScoreScript.LeafFactory script
         ) throws IOException {
-            final var ctx = new GroupingMixupRescorer.Context(window, fieldData, script);
+            return rescore(topDocs, fieldData, window, script, ExecutionHint.DEFAULT);
+        }
+
+        TopDocs rescore(
+            TopDocs topDocs, IndexFieldData<?> fieldData, int window, ScoreScript.LeafFactory script, ExecutionHint hint
+        ) throws IOException {
+            final var ctx = new GroupingMixupRescorer.Context(window, fieldData, script, hint);
             return GroupingMixupRescorer.INSTANCE.rescore(topDocs, new IndexSearcher(reader), ctx);
         }
 
