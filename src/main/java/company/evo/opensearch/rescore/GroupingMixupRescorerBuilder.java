@@ -39,6 +39,25 @@ import java.util.Objects;
 
 public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupRescorerBuilder> {
     public static final String NAME = "grouping_mixup";
+    /**
+     * Name on the wire of a rescorer with options that the original format of {@link #NAME} has no place for.
+     * The stream version is the version of OpenSearch, not of the plugin, so this format has its own version.
+     * A rescorer is sent in the oldest format that can hold its options: requests without new options work during
+     * a rolling upgrade, and old nodes reject only the others. It is not a name for search requests.
+     */
+    public static final String NAME_VERSIONED = "grouping_mixup_versioned";
+
+    /** The format of {@link #NAME}, which must never change. Its version is not written. */
+    private static final int FORMAT_ORIGINAL = 0;
+    /** Adds the execution hint. */
+    private static final int FORMAT_EXECUTION_HINT = 1;
+    /**
+     * To add an option: add a format, return it from {@link #formatVersion} when the option is set, and write and read
+     * the option after all the others if the version is not older. An option must be optional on the wire,
+     * as a later format is also used when only later options are set.
+     */
+    private static final int FORMAT_LATEST = FORMAT_EXECUTION_HINT;
+
     private static ParseField GROUPING_FIELD_FIELD = new ParseField("field", "group_field");
     private static ParseField RESCORE_SCRIPT_FIELD = new ParseField("rescore_script", "decline_script");
     private static ParseField EXECUTION_HINT_FIELD = new ParseField("execution_hint");
@@ -67,12 +86,36 @@ public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupR
         this.rescoreScript = rescoreScript;
     }
 
+    /** Reads the original format, written under {@link #NAME}. */
     public GroupingMixupRescorerBuilder(StreamInput in) throws IOException {
+        this(in, false);
+    }
+
+    private GroupingMixupRescorerBuilder(StreamInput in, boolean versioned) throws IOException {
         super(in);
+        final int version = versioned ? in.readVInt() : FORMAT_ORIGINAL;
+        if (version > FORMAT_LATEST) {
+            throw new IllegalArgumentException(
+                "Unsupported format version of [" + NAME + "] rescorer: [" + version + "], the latest supported is ["
+                    + FORMAT_LATEST + "]. All nodes must have the plugin version that supports the requested options"
+            );
+        }
         this.groupByField = in.readString();
         this.rescoreScript = new Script(in);
-        final String executionHint = in.readOptionalString();
-        this.executionHint = executionHint != null ? ExecutionHint.fromString(executionHint) : null;
+        if (version >= FORMAT_EXECUTION_HINT) {
+            final String hint = in.readOptionalString();
+            this.executionHint = hint != null ? ExecutionHint.fromString(hint) : null;
+        }
+    }
+
+    /** Reads what is written under {@link #NAME_VERSIONED}. */
+    public static GroupingMixupRescorerBuilder readVersioned(StreamInput in) throws IOException {
+        return new GroupingMixupRescorerBuilder(in, true);
+    }
+
+    /** The oldest format that can hold all the options that are set. */
+    private int formatVersion() {
+        return executionHint != null ? FORMAT_EXECUTION_HINT : FORMAT_ORIGINAL;
     }
 
     GroupingMixupRescorerBuilder executionHint(ExecutionHint executionHint) {
@@ -86,9 +129,15 @@ public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupR
 
     @Override
     public void doWriteTo(StreamOutput out) throws IOException {
+        final int version = formatVersion();
+        if (version > FORMAT_ORIGINAL) {
+            out.writeVInt(version);
+        }
         out.writeString(groupByField);
         rescoreScript.writeTo(out);
-        out.writeOptionalString(executionHint != null ? executionHint.toString() : null);
+        if (version >= FORMAT_EXECUTION_HINT) {
+            out.writeOptionalString(executionHint != null ? executionHint.toString() : null);
+        }
     }
 
     @Override
@@ -104,7 +153,7 @@ public class GroupingMixupRescorerBuilder extends RescorerBuilder<GroupingMixupR
 
     @Override
     public String getWriteableName() {
-        return NAME;
+        return formatVersion() > FORMAT_ORIGINAL ? NAME_VERSIONED : NAME;
     }
 
     @Override
