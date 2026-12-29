@@ -289,3 +289,6 @@ rescore:
 ```
 
 Numeric grouping fields have no ordinals, so the hint has no effect on them.
+
+During a rolling upgrade from a plugin version without `execution_hint`, do not set it (not even to `map`)
+until all nodes are upgraded: old nodes reject such requests. Requests without the hint work in a mixed cluster.

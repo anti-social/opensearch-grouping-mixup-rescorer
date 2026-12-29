@@ -19,10 +19,16 @@
 
 package company.evo.opensearch.rescore;
 
+import company.evo.opensearch.plugin.GroupingMixupPlugin;
+
+import org.opensearch.Version;
+import org.opensearch.common.io.stream.BytesStreamOutput;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.ParseField;
 import org.opensearch.core.common.bytes.BytesReference;
-import org.opensearch.core.common.io.stream.Writeable;
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
@@ -32,13 +38,16 @@ import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.script.ScoreScript;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
+import org.opensearch.search.SearchModule;
 import org.opensearch.search.lookup.SearchLookup;
 import org.opensearch.search.rescore.RescoreContext;
 import org.opensearch.search.rescore.RescorerBuilder;
-import org.opensearch.test.AbstractWireSerializingTestCase;
+import org.opensearch.test.AbstractWireTestCase;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import static java.util.Collections.singletonList;
 import static org.mockito.ArgumentMatchers.any;
@@ -46,7 +55,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-public class GroupingMixupRescorerBuilderTests extends AbstractWireSerializingTestCase<GroupingMixupRescorerBuilder> {
+public class GroupingMixupRescorerBuilderTests extends AbstractWireTestCase<GroupingMixupRescorerBuilder> {
     @Override
     public NamedXContentRegistry xContentRegistry() {
         return new NamedXContentRegistry(singletonList(
@@ -73,8 +82,70 @@ public class GroupingMixupRescorerBuilderTests extends AbstractWireSerializingTe
     }
 
     @Override
-    protected Writeable.Reader<GroupingMixupRescorerBuilder> instanceReader() {
-        return GroupingMixupRescorerBuilder::new;
+    protected GroupingMixupRescorerBuilder copyInstance(GroupingMixupRescorerBuilder instance, Version version)
+            throws IOException
+    {
+        return (GroupingMixupRescorerBuilder) copyNamedWriteable(
+                instance, pluginNamedWriteables(), RescorerBuilder.class, version);
+    }
+
+    /** The registry as a node with the plugin builds it. */
+    private static NamedWriteableRegistry pluginNamedWriteables() {
+        GroupingMixupPlugin plugin = new GroupingMixupPlugin();
+        List<NamedWriteableRegistry.Entry> entries = new ArrayList<>(
+                new SearchModule(Settings.EMPTY, singletonList(plugin)).getNamedWriteables());
+        entries.addAll(plugin.getNamedWriteables());
+        return new NamedWriteableRegistry(entries);
+    }
+
+    /** Plugins before the execution hint read the window size, the field and the script, and nothing more. */
+    public void testWireFormatWithoutExecutionHintIsReadableByOldPlugin() throws IOException {
+        Script script = positionScript(new HashMap<>());
+        GroupingMixupRescorerBuilder builder = new GroupingMixupRescorerBuilder("brand", script).windowSize(42);
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.writeNamedWriteable(builder);
+            try (StreamInput in = out.bytes().streamInput()) {
+                assertEquals("grouping_mixup", in.readString());
+                assertEquals(Integer.valueOf(42), in.readOptionalVInt());
+                assertEquals("brand", in.readString());
+                assertEquals(script, new Script(in));
+                assertEquals(0, in.available());
+            }
+        }
+    }
+
+    /** The bytes are fixed: released plugins have to read them. An old node fails on the unknown name. */
+    public void testWireFormatWithExecutionHint() throws IOException {
+        Script script = positionScript(new HashMap<>());
+        for (ExecutionHint hint : ExecutionHint.values()) {
+            GroupingMixupRescorerBuilder builder =
+                    new GroupingMixupRescorerBuilder("brand", script).executionHint(hint).windowSize(42);
+            try (BytesStreamOutput out = new BytesStreamOutput()) {
+                out.writeNamedWriteable(builder);
+                try (StreamInput in = out.bytes().streamInput()) {
+                    assertEquals("grouping_mixup_versioned", in.readString());
+                    assertEquals(Integer.valueOf(42), in.readOptionalVInt());
+                    assertEquals(1, in.readVInt());
+                    assertEquals("brand", in.readString());
+                    assertEquals(script, new Script(in));
+                    assertEquals(hint.toString(), in.readOptionalString());
+                    assertEquals(0, in.available());
+                }
+            }
+        }
+    }
+
+    public void testNewerFormatVersionIsRejected() throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.writeOptionalVInt(42);
+            out.writeVInt(2);
+            try (StreamInput in = out.bytes().streamInput()) {
+                IllegalArgumentException e = expectThrows(
+                        IllegalArgumentException.class, () -> GroupingMixupRescorerBuilder.readVersioned(in));
+                assertTrue(e.getMessage(), e.getMessage().startsWith(
+                        "Unsupported format version of [grouping_mixup] rescorer: [2], the latest supported is [1]"));
+            }
+        }
     }
 
     public void testSerializationDeserialization() throws IOException {

@@ -24,11 +24,13 @@ import company.evo.opensearch.rescore.GroupingMixupRescorerBuilder;
 import company.evo.opensearch.script.PositionRecipScriptEngine;
 
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.ScriptPlugin;
 import org.opensearch.plugins.SearchPlugin;
 import org.opensearch.script.ScriptContext;
 import org.opensearch.script.ScriptEngine;
+import org.opensearch.search.rescore.RescorerBuilder;
 
 import java.util.Collection;
 import java.util.List;
@@ -44,6 +46,17 @@ public class GroupingMixupPlugin extends Plugin
                     GroupingMixupRescorerBuilder.NAME,
                     GroupingMixupRescorerBuilder::new,
                     GroupingMixupRescorerBuilder::fromXContent
+            )
+        );
+    }
+
+    @Override
+    public List<NamedWriteableRegistry.Entry> getNamedWriteables() {
+        return singletonList(
+            new NamedWriteableRegistry.Entry(
+                    RescorerBuilder.class,
+                    GroupingMixupRescorerBuilder.NAME_VERSIONED,
+                    GroupingMixupRescorerBuilder::readVersioned
             )
         );
     }
